@@ -1,222 +1,123 @@
 # Architecture
 
-This document describes how Khaata AI is built and how data flows through the
-system. It covers the tech stack, the folder layout, and the end-to-end request
-flow — from a PDF upload to rendered insights.
+This is how Khaata AI is built and how one request travels through it.
 
 ## Tech stack
 
-| Layer        | Technology                                   |
-| ------------ | -------------------------------------------- |
-| Frontend     | React 19 + Vite 8 + React Router 7           |
-| Backend      | Node.js + Express 5 (CommonJS)               |
-| File upload  | Multer (in-memory storage, 10 MB limit)      |
-| PDF parsing  | `pdf-parse` v2                               |
-| AI           | Google Gemini API (free tier), `axios`       |
-| Storage      | JSON file (`backend/data/history.json`)      |
-| Deployment   | Render (web + static services)               |
-
-> **Why axios, not fetch?** Axios parses JSON automatically (`res.data` is already
-> the object) and throws automatically on non-2xx responses — so API calls need
-> less manual `JSON.parse()` / `res.ok` handling. Chosen mainly for readability:
-> the same call is a few lines instead of fetch's ceremony.
+| Layer | Technology |
+| --- | --- |
+| Frontend | React 19, Vite, React Router 7, Axios |
+| Backend | Node.js, Express 5 (CommonJS) |
+| Login | bcryptjs password hashes, JWT (`jsonwebtoken`) |
+| Upload | Multer, PDF kept in memory, 10 MB max |
+| PDF text | `pdf-parse` v2 |
+| AI | Google Gemini through `axios` |
+| Database | MongoDB Atlas, Mongoose |
+| Hosting | Render. Frontend static site, backend web service |
 
 ## Folder layout
 
-```
+```text
 khata_ai/
-├── backend/                          # Express API
-│   └── src/
-│       ├── server.js                 # HTTP entry point + [env] startup logs
-│       ├── app.js                    # Express app: middleware + route mounting
-│       ├── config/env.js             # dotenv loader (port, limits)
-│       ├── routes/
-│       │   ├── index.js              # Aggregates /api sub-routers
-│       │   ├── statement.routes.js   # /upload + /history routes
-│       │   └── chat.routes.js        # /chat/message (bot, latest upload)
-│       ├── controllers/
-│       │   ├── statement.controller.js   # Upload + history handlers
-│       │   └── chat.controller.js    # Rule-based chat answers (no AI yet)
-│       ├── middlewares/
-│       │   ├── upload.js             # Multer (PDF only, in-memory)
-│       │   └── errorHandler.js       # Central error → HTTP response
-│       ├── services/
-│       │   ├── pdfParser.js          # PDF buffer → raw text
-│       │   ├── statementParser.js    # Raw text → transactions + summary
-│       │   ├── aiCategorizer.js      # Gemini call for "Other" merchants
-│       │   └── historyStore.js       # JSON-file persistence
-│       └── data/                     # history.json (gitignored, created at runtime)
-├── frontend/                         # React (Vite)
-│   └── src/
-│       ├── main.jsx                  # React entry point
-│       ├── App.jsx                   # Sidebar layout + routes
-│       ├── App.css                   # Design system / all styles
-│       ├── pages/
-│       │   ├── Statements.jsx        # PDF upload + analysis dashboard
-│       │   ├── History.jsx           # Date-wise upload history
-│       │   └── Chat.jsx              # Static demo chat (not wired to Gemini)
-├── render.yaml                       # Render blueprint (backend + frontend)
-├── docs/                             # This documentation
-└── README.md
+├── frontend/src/
+│   ├── main.jsx
+│   ├── App.jsx                      # routes and sidebar
+│   ├── api.js                       # adds the Bearer token
+│   ├── context/AuthContext.jsx      # saves khata_token
+│   └── pages/                       # Login, Register, Statements, History, Chat
+├── backend/src/
+│   ├── server.js                    # connect MongoDB, then listen
+│   ├── app.js                       # cors, json, logger, /api, health, errors
+│   ├── db.js                        # mongoose.connect
+│   ├── config/env.js                # port, mongo URI, JWT secret, JWT expiry
+│   ├── models/User.js
+│   ├── models/Statement.js
+│   ├── routes/                      # auth, statements, chat
+│   ├── controllers/                 # register, login, upload, history, chat
+│   ├── middlewares/
+│   │   ├── auth.js                  # create and check the JWT
+│   │   ├── upload.js                # PDF only
+│   │   └── errorHandler.js
+│   └── services/
+│       ├── pdfParser.js
+│       ├── statementParser.js       # bank + PhonePe, summary, keywords
+│       ├── aiCategorizer.js         # Gemini for leftover shops
+│       ├── aiAnalyst.js             # Gemini for free-form chat
+│       └── historyStore.js          # save and list statements
+└── docs/
 ```
 
-## Request flow (PDF upload)
+## Startup
 
-```
-Browser (Statements.jsx)
-  drag & drop or click → file selected
-  FormData.append("statement", file)
-        │  POST {API_BASE}/api/statements/upload   (multipart/form-data)
-        ▼
-Express app.js
-  cors() → express.json() → [req] logger → /api router
+`server.js` calls `connectDB()`. If `MONGODB_URI` is missing or Atlas rejects the IP, the error is logged and the HTTP server still starts. `GET /` can return "backend is running" while login fails, because login is the first place that actually queries `users`.
 
-statement.routes.js
-  router.post("/upload", upload.single("statement"), uploadStatement)
-        │
-        ▼
-middlewares/upload.js (Multer)
-  validates: mimetype === "application/pdf", size ≤ 10 MB
-  stores bytes in memory → req.file.buffer
-        │
-        ▼
-controllers/statement.controller.js
-  1. extractPdfText(buffer)                 → raw text + page count
-  2. parseTransactions(text)                → keyword-categorized transactions
-  3. collect unique "Other" merchants
-  4. aiCategorize(merchants)                → {merchant: category} or null
-  5. apply AI results to Other transactions (if any)
-  6. buildSummary(transactions) → spent/received/net/categories/ledgerScore
-  7. addEntry({ ... })                      → history.json
-  8. res.json({ message, fileName, totalPages, rawText, transactions, summary })
-```
+## Middleware, in order
 
-JSON is sent to the client, which renders:
+Every request passes through `app.js`:
 
-1. Result bar (file name, page/txn counts, **Clear statement**)
-2. Stat cards (Total Spent, Total Received, Net Balance, Ledger Score)
-3. Category Breakdown table (default view)
-4. Search bar
-5. Transactions table — **hidden until a category is clicked or a search is typed**
+1. `cors()` so the React origin can call the API.
+2. `express.json()` so login and chat can read a JSON body.
+3. A logger: `[req] POST /api/auth/login`.
+4. The router at `/api`.
+5. `GET /`, which does not touch the database.
+6. A 404 JSON response for unknown paths.
+7. `errorHandler`, which must stay last.
 
-## Parsing pipeline
+Route middleware is extra:
 
-The PDF text is parsed by one of two strategies, auto-detected in
-`statementParser.js`:
+| Middleware | Where | What it does |
+| --- | --- | --- |
+| `auth(true)` | upload, history, chat, `/api/auth/me` | Requires `Authorization: Bearer <token>`. Verifies the signature with `JWT_SECRET`. Sets `req.user = { id, email }`. Missing or bad token returns 401. |
+| `upload.single("statement")` | `POST /api/statements/upload` | Accepts one PDF in memory. Rejects other types and files over 10 MB. |
 
-| Format | Detection                              | Parser                     |
-| ------ | -------------------------------------- | -------------------------- |
-| Bank   | Line matches `SNo DD.MM.YYYY remark… amount balance` | `parseBankTransactions` |
-| PhonePe | `Mon DD, YYYY` headers or "Transaction Statement for" | `parsePhonePeTransactions` |
+`auth(false)` exists in the code for an optional token. The current routes all use `auth(true)`.
 
-### Credit / debit detection (bank format)
+## JWT
 
-`classifyType` compares the transaction amount against the account balance
-delta between consecutive rows:
-
-- `delta = balance[i] - balance[i-1]`
-- `delta > 0` and matches amount → **credit**
-- `delta < 0` and matches amount → **debit**
-- If no previous balance, keyword heuristics fall back (credit / debit / default debit)
-
-### Merchant extraction
-
-Patterns tried in order (`extractMerchant`):
-
-1. `UPI/<name>/…` — UPI payment recipient
-2. `Paid to / Payment to / Received from / Sent to <name>`
-3. `Mobile recharged <num> <name>`
-4. First line of the remark (truncated to 40 chars)
-
-### Categorization
-
-1. Keyword rules (`CATEGORY_RULES`) — substring match on merchant + remark words
-2. Word regex (`CATEGORY_WORD_RE`) — bounded `\b…\b` matches to avoid matching
-   random substrings in UPI reference hashes
-3. Everything unmatched → `Other`
-
-Unknown-`Other` merchants are sent to Gemini in `aiCategorizer.js` for a second
-pass (see below).
-
-## Hybrid AI categorization
-
-**Goal:** make uploads fast and free, but still classify merchants the keyword
-rules cannot recognize (mostly UPI payments to individuals / local shops).
-
-Flow in the controller:
+The token is created only in `issueToken` (`backend/src/middlewares/auth.js`):
 
 ```js
-const unknownMerchants = [
-  ...new Set(
-    transactions.filter(t => t.category === "Other").map(t => t.merchant)
-  ),
-];
-
-if (unknownMerchants.length > 0) {
-  const map = await aiCategorize(unknownMerchants);   // null on any failure
-  if (map) {
-    for (const t of transactions) {
-      if (t.category === "Other" && map[t.merchant] && map[t.merchant] !== "Other") {
-        t.category = map[t.merchant];
-      }
-    }
-  }
-}
+jwt.sign(
+  { sub: userId, email },
+  jwtSecret,
+  { expiresIn: "7d" }
+)
 ```
 
-`aiCategorize` (`backend/src/services/aiCategorizer.js`):
+`sub` is the MongoDB user `_id`. Register calls `issueToken` after `User.create`. Login calls it after `bcrypt.compare` succeeds. The browser stores the string in `localStorage` as `khata_token`. `frontend/src/api.js` copies it onto later requests. The token is not written to MongoDB.
 
-- Sends **one batched request per upload** (all unique "Other" merchants at once).
-- Calls `POST https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent`
-- Auth via `X-goog-api-key` header (not URL param).
-- `responseMimeType: "application/json"`, `temperature: 0.1`,
-  `maxOutputTokens: 8192` → structured JSON, no truncation.
-- Validates every returned category against the known category list.
-- **Fail-safe:** any error (missing key, HTTP 429 quota, network, bad JSON)
-  returns `null` → the controller keeps the keyword-only result. An upload
-  never breaks because the AI failed.
+## Upload pipeline
 
-```
-1 PDF = 1 batched AI request  (PhonePe 37 txns → ~15 unknown → 1 call)
-```
+`POST /api/statements/upload` runs this sequence:
 
-## Storage (history)
+1. `auth` sets `req.user.id`.
+2. Multer puts the PDF buffer on `req.file`.
+3. `pdfParser.extractPdfText` returns `{ text, pages }`.
+4. `statementParser.parseTransactions` chooses a layout.
+   - PhonePe when the text has dates like `Oct 15, 2026`, or the phrase `Transaction Statement for`.
+   - Otherwise the bank layout: a line like `1 15.10.2026 remark`, then amount and running balance. Debit or credit comes from how the balance changed.
+5. Keyword rules set a category. Names still marked `Other` go to `aiCategorizer`. One Gemini call returns a map of merchant to category. A failed call leaves those rows as `Other`.
+6. `buildSummary` adds spent, received, net, ledger score, and category totals.
+7. `historyStore.addEntry` inserts one `statements` document with `user` set to the logged-in id.
 
-`historyStore.js` persists every upload to a single JSON file:
+The PDF bytes are discarded after parsing.
 
-- Location: `backend/data/history.json`
-- Writes are **atomic**: write to `history.json.tmp` then `rename` over the file.
-- Reads are **sorted newest-first** on `GET /api/statements/history`.
-- `backend/data/` is gitignored.
-- ⚠️ Render works on an **ephemeral filesystem** — redeploys/restarts wipe it.
+The ledger score is `(received - spent) / received`, clamped from 0 to 100. A file that parses to zero transactions is still saved, with score 50 and an empty `transactions` array. That is what happened to the invoice in the database. A matching bank or PhonePe PDF is saved with a real count.
 
-## Ledger Score
+## Chat pipeline
 
-A 0–100 "savings health" score computed in `buildSummary`:
+`POST /api/chat/message` loads the newest statement for `req.user.id` only.
 
-```js
-savingsRate     = (totalReceived - totalSpent) / totalReceived
-ledgerScore     = clamp(0, 100, round(savingsRate * 100))
-```
+Known phrases are answered from the saved numbers, with no Gemini call: a category name, `total spent`, `kharcha`, `received`, `net`, `ledger score`, `how many`, `overview`, and a greeting. Matching is by whole word, so `which` is not treated as `hi`, and `spending` is not treated as `spent`.
 
-- High score → earning more than spending (surplus).
-- Low score → spending more than earning (deficit).
-- If there is no income (`totalReceived === 0`) but there are debits, a fallback
-  score based on the average transaction size is used (range 30–70).
-- Default `50` when there is no data.
+The Spent / Received / Net / Score strip is returned only for `overview`. Other fixed answers are one sentence.
 
-## Debug logging
+Anything else is sent to `aiAnalyst` with the summary and at most 120 transactions. Gemini is told to answer only from that JSON. If the key is missing or the call fails, the API returns the fixed "I didn't quite get that" message.
 
-Every stage logs a tagged line so a live deploy can be diagnosed from the
-Render "Logs" tab (or the terminal in local dev). The Gemini key value is
-**never logged** — only its presence and length:
+## Where Gemini can fail without breaking the app
 
-| Tag         | File            | Example                                            |
-| ----------- | --------------- | -------------------------------------------------- |
-| `[env]`     | server.js       | `GEMINI_API_KEY=SET (39 chars)` / `MISSING`        |
-| `[req]`     | app.js          | `POST /api/statements/upload`                      |
-| `[pdf]`     | pdfParser.js    | `extracted 18234 chars \| 8 page(s)`                |
-| `[upload]`  | controller      | `AI map applied to 5 transaction(s)`               |
-| `[ai]`      | aiCategorizer   | `HTTP 429 → falling back to keywords`              |
-| `[history]` | historyStore    | `added entry … \| total entries: 5`                |
-| `[upload]`  | frontend        | console message on success/failure (browser DevTools) |
+| Moment | If Gemini fails |
+| --- | --- |
+| Upload categorization | Unknown shops stay `Other`. The statement still saves. |
+| Free-form chat | The user sees the fallback sentence. Fixed phrases still work. |
+| Login, history, keyword totals | Gemini is not involved. |

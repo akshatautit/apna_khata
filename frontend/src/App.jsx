@@ -26,7 +26,7 @@ function Sidebar() {
   return (
     <aside className="sidebar">
       <div className="brand">
-        <div className="brand-mark">Khaata AI</div>
+        <img className="brand-mark" src="/khata_green_logo.svg" alt="Khata logo" />
         <div className="brand-sub">smart money insights</div>
       </div>
       <nav className="nav">

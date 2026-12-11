@@ -1,125 +1,51 @@
 # Features
 
-Current functional scope of Khaata AI.
+What the running app does.
 
-## 1. PDF upload
+## Accounts
 
-- Drag & drop or file picker; PDF only (type + size validated both client- and
-  server-side: `application/pdf`, ≤ 10 MB).
-- Upload sends a single `multipart/form-data` request to `/api/statements/upload`.
-- Errors show inline on the page (wrong type, missing backend, parse failure).
+- Register with email and password. Password is stored as a bcrypt hash.
+- Login. Wrong email and wrong password are different messages.
+- A JWT lasts 7 days and is kept in `localStorage` as `khata_token`.
+- Statements, History, and Chat redirect to `/login` when there is no token.
+- Logout clears the token. There is no password-reset screen and no delete-account screen.
 
-## 2. Statement parsing (PhonePe + ICICI/bank)
+## PDF upload
 
-Auto-detects the statement layout:
+- Drag and drop or file picker on `/statements`.
+- PDF only, up to 10 MB, checked in the browser and again by Multer.
+- The result shows spent, received, net, ledger score, categories, and transactions.
+- You can filter by a category or by a search string. The page shows up to 50 rows.
 
-- **Bank format** (`SNo DD.MM.YYYY remark … amount balance`): used for ICICI and
-  similar. Credit/debit derived from the balance delta between rows.
-- **PhonePe format** (`Mon DD, YYYY` + `DEBIT/CREDIT ₹amount details`): type
-  comes from the explicit line token.
+## Parsing
 
-Each transaction is normalized to:
+- PhonePe statements: date lines like `Oct 15, 2026`, then `DEBIT` or `CREDIT` and an amount.
+- Bank statements: lines like `1 15.10.2026 ... amount balance`.
+- Any other PDF is saved with zero transactions. The upload does not fail.
 
-```
-{ sno, date (DD/MM/YYYY), merchant, category, type, amount, balance }
-```
+## Categories
 
-## 3. Hybrid AI categorization
+Twelve labels: Food, Grocery, Transport, Bills & Utilities, Entertainment, Shopping, Health, Rent, Salary, Transfer, ATM, Other.
 
-Two passes, in order:
+Keywords run first. Gemini categorizes the shops that are still Other. If Gemini fails, those shops stay Other and the file still saves.
 
-1. **Keyword rules** (fast, free, offline) — substring + bounded-regex matching
-   against a large merchant dictionary.
-2. **Gemini (free tier)** — the remaining unique "Other" merchants are sent in
-   **one batched request** per upload; the AI's merchant→category map is applied
-   back into the transactions when it succeeds.
+## History
 
-Any AI failure (missing key, 429 quota, bad JSON, network) falls back silently to
-keyword-only results — an upload never fails because of AI.
+`/history` lists this user's uploads, grouped by `uploadedDate`. Each card can expand to totals, categories, and the first transactions. Data is in MongoDB, so a Render restart does not erase it.
 
-### Categories
+## Chat
 
-```
-Food | Grocery | Transport | Bills & Utilities | Entertainment | Shopping |
-Health | Rent | Salary | Transfer | ATM | Other
-```
+`/chat` answers from the newest upload only.
 
-### Recognized keyword coverage (examples)
+- Overview shows spent, received, net, score, and transaction count.
+- A category chip appears only when that category has rows. Clicking it lists those transactions.
+- `total spent`, `net`, `ledger score`, and `how many` answer in one sentence.
+- Any other question goes to Gemini with the saved summary and up to 120 transactions.
+- No upload yet: the composer stays disabled and the page links to Statements.
 
-| Category             | Examples                                              |
-| -------------------- | ----------------------------------------------------- |
-| Food                 | Zomato, Swiggy, Domino's, KFC, biryani, cafe, sweets, vada |
-| Grocery              | D Mart, Big Basket, JioMart, Zepto, Blinkit, kirana, dairy |
-| Transport            | Ola, Uber, Rapido, petrol, metro, IRCTC, toll, fastag, Maha Mumbai |
-| Bills & Utilities    | Electricity, gas, broadband, recharge, Jio/Airtel, insurance, AWS |
-| Entertainment        | Netflix, Prime, Hotstar, Spotify, BookMyShow, PVR, games |
-| Shopping             | Myntra, Amazon, Flipkart, Zudio, Nykaa, foxtale, savana |
-| Health               | Hospital, pharmacy, Apollo, doctor, netmeds, 1mg      |
-| Rent / Salary / Transfer / ATM | rent, salary/payout, fund transfer/NEFT, ATM/cash |
+## Not built
 
-Merchants not matched by anything (mainly UPI payments to individuals) stay
-`Other` until Gemini classifies them.
-
-## 4. Analysis dashboard (`/statements`)
-
-After an upload, the page shows:
-
-- **Stat cards** — Total Spent, Total Received, Net Balance, Ledger Score.
-- **Category Breakdown** — table of categories with debit/credit totals and
-  transaction counts, sorted by volume.
-- **Transactions** — hidden by default to keep the page clean. Two ways to see it:
-  - click a category row (shows only that category's transactions),
-  - type in the search bar (filters by merchant / category / date).
-  - Both filters combine; "Clear filters" resets everything.
-  - Up to 50 rows rendered; amounts show +/− and INR formatting.
-- **Clear statement** — resets the dashboard to start a new upload.
-
-## 5. History (`/history`)
-
-Every upload is persisted and listed, grouped **by upload date**:
-
-- Day header with per-day totals (spent / received, txn count).
-- Expandable cards per file: upload time, page/txn counts, spent/received/net,
-  ledger score, category breakdown, and the first 50 transactions.
-- Backed by `backend/data/history.json` (JSON file, atomic writes). Latest first.
-- ⚠️ Ephemeral on Render (see Deployment docs).
-
-## 6. Search
-
-- Live client-side filtering as you type.
-- Matches merchant name, category name, or date substring.
-- Combines with the active category filter.
-
-## 7. Debug logging
-
-Tagged logs at every hop — `[env]`, `[req]`, `[pdf]`, `[upload]`, `[ai]`,
-`[history]` — so production issues can be diagnosed from the Render Logs tab
-or the browser Console. The Gemini key value is never printed.
-
-## 8. Chat (`/chat`) — hybrid, works on the latest upload
-
-The Chat page is no longer a static demo. It loads the **most recent upload**
-and answers questions about it.
-
-- Bot greeting + a pinned file card (current statement name + txn count).
-- **Quick-reply buttons** — "Overview" + all 12 categories. Clicking one sends a
-  query (no AI, instant).
-- **Free text** — rule-based understanding: category names/aliases,
-  `overview`, `total spent`, `received`, `net balance`, `ledger score`, `how
-  many`, greetings.
-- Category replies render a mini transactions table + spent/received totals.
-- Summary replies render stat-pill cards (spent / received / net / score / txns).
-- No statement yet → bot links to the Statements page, composer disabled.
-
-Everything in chat is currently **rule-based (no Gemini)**. Unrecognized
-questions return a fallback message. **Next step:** route unmatched questions to
-Gemini for natural-language analysis (trends, "where did I overspend", savings
-advice).
-
-## Not implemented yet (Roadmap)
-
-- Real AI chat over the uploaded data (replace the Chat demo).
-- MongoDB/Postgres persistence (replace JSON file; survive Render redeploys).
-- Auth (JWT + bcrypt) / multi-user.
-- Monthly trends, top merchants, spending insights.
-- Cross-upload search from History.
+- Password reset and email verification.
+- Deleting or editing a statement.
+- Chat across older uploads, or a conversation memory beyond the current page.
+- Automated tests for the parsers.

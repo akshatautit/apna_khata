@@ -1,182 +1,105 @@
-# API Reference
+# API
 
 Base URLs:
 
-- Local dev: `http://localhost:5000`
-- Render backend: `https://apna-khata-5rlb.onrender.com`
+- Local: `http://localhost:5000`
+- Live: `https://apna-khata-backend.onrender.com`
 
-All routes are mounted under `/api` except the health check. Responses are
-JSON. Errors follow `{ "error": "<message>" }`.
+Protected routes need this header, which `frontend/src/api.js` adds from `localStorage`:
 
-## `GET /` — Health check
+```text
+Authorization: Bearer <token>
+```
+
+Errors use `{ "error": "<message>" }`.
+
+## `GET /`
+
+No login. Does not check MongoDB.
 
 ```json
 { "message": "Khaata AI backend is running!" }
 ```
 
-## `POST /api/statements/upload` — Upload & parse a PDF
+## `POST /api/auth/register`
 
-`multipart/form-data`, field name **must be `statement`**.
+JSON body: `name` (optional), `email`, `password` (at least 6 characters).
 
-| Constraint       | Value                         |
-| ---------------- | ----------------------------- |
-| File field       | `statement`                   |
-| Allowed type     | `application/pdf`             |
-| Max size         | 10 MB                         |
+- `201` `{ token, expiresIn, user }` where `user` is `{ id, name, email }`
+- `400` email or password missing, or password shorter than 6 characters
+- `409` `email already registered`
+- `500` database not connected, including `users.findOne() buffering timed out`
 
-**Request example (curl):**
+## `POST /api/auth/login`
 
-```bash
-curl -F "statement=@statement.pdf" http://localhost:5000/api/statements/upload
-```
+JSON body: `email`, `password`.
 
-**Response `200 OK`:**
+- `200` `{ token, expiresIn, user }`
+- `400` email or password missing
+- `401` `No account with this email. Register first.`
+- `401` `Wrong password for this email.`
+- `500` database not connected
+
+The token is created by `issueToken` in `backend/src/middlewares/auth.js`. It expires in 7 days.
+
+## `GET /api/auth/me`
+
+Login required. Returns `{ user: { id, name, email } }`. `passwordHash` is not included.
+
+- `401` `Authentication required` or `Invalid or expired token`
+- `404` user id in the token no longer exists
+
+## `POST /api/statements/upload`
+
+Login required. `multipart/form-data`, field name `statement`. PDF only, max 10 MB.
+
+`200` body:
 
 ```json
 {
   "message": "PDF parsed successfully",
-  "fileName": "phonepe_statement.pdf",
-  "totalPages": 8,
-  "rawText": "...raw extracted text...",
-  "transactions": [
-    {
-      "sno": 1,
-      "date": "18/04/2026",
-      "merchant": "Zomato",
-      "category": "Food",
-      "type": "debit",
-      "amount": 345.5,
-      "balance": 21421.55
-    }
-  ],
+  "fileName": "statement.pdf",
+  "totalPages": 2,
+  "rawText": "...",
+  "transactions": [],
   "summary": {
-    "totalSpent": 43162.74,
-    "totalReceived": 54624,
-    "net": 11461.26,
-    "ledgerScore": 21,
-    "transactionCount": 126,
-    "categories": [
-      { "name": "Food", "spent": 2324.9, "received": 0, "count": 15 }
-    ]
+    "totalSpent": 0,
+    "totalReceived": 0,
+    "net": 0,
+    "ledgerScore": 50,
+    "transactionCount": 0,
+    "categories": []
   }
 }
 ```
 
-Notes:
+A parsed bank or PhonePe file fills `transactions` and the summary. An unmatched PDF still returns 200 with `transactionCount: 0`.
 
-- `date` is normalized to `DD/MM/YYYY`.
-- `type` is `"credit"` (money in) or `"debit"` (money out).
-- `balance` may be `null` in PhonePe statements (balance is not transcribed).
-- `category` reflects the final hybrid result (keywords + AI, when it succeeds).
-- Categories are sorted by total volume (spent + received) descending.
-- The upload is **also saved to history** automatically.
+| Status | When |
+| --- | --- |
+| `400` | No file, not a PDF, or larger than 10 MB |
+| `401` | Missing or bad token |
+| `500` | The PDF parser threw |
 
-**Errors:**
+## `GET /api/statements/history`
 
-| Status | Cause                                        |
-| ------ | -------------------------------------------- |
-| 400    | No file / wrong field name / non-PDF / >10 MB |
-| 500    | PDF extraction or parsing failure            |
+Login required. Returns `{ entries: [...] }`, newest first, only rows whose `user` is the token's user id. If MongoDB is disconnected, the list is empty rather than a 500.
 
-```json
-{ "error": "Only PDF files are allowed!" }
-{ "error": "No PDF file uploaded" }
-{ "error": "Upload error: File too large" }
-```
+## `POST /api/chat/message`
 
-## `GET /api/statements/history` — List upload history
+Login required. JSON body: `{ "message": "total spent" }`.
 
-Returns all uploaded statements, **newest first**.
+Uses only that user's latest statement.
 
-**Response `200 OK`:**
+| `type` in the response | When |
+| --- | --- |
+| `empty` | This user has no statement yet |
+| `greeting` | The message is only a greeting |
+| `category` | A category name. May include a transaction table |
+| `fact` | Spent, received, net, score, or count. One sentence, no stat strip |
+| `summary` | `overview`. Includes `summary` so the UI can show the five numbers |
+| `analysis` | Gemini answered a free-form question |
+| `fallback` | Gemini was unavailable and the phrase was not recognized |
+| `error` | The message was blank |
 
-```json
-{
-  "entries": [
-    {
-      "id": "1792141210000-ab12cd",
-      "fileName": "phonepe_statement.pdf",
-      "uploadedAt": "2026-09-13T10:15:00.000Z",
-      "uploadedDate": "2026-09-13",
-      "totalPages": 8,
-      "transactionCount": 126,
-      "summary": { "totalSpent": 43162.74, "totalReceived": 54624, "net": 11461.26, "ledgerScore": 21, "transactionCount": 126, "categories": [] },
-      "transactions": [ ]
-    }
-  ]
-}
-```
-
-An empty deployment returns `{ "entries": [] }`.
-
-⚠️ History is stored in a JSON file on the server disk. On Render this is
-**ephemeral** — cleared on restart/redeploy.
-
-## `POST /api/chat/message` — Ask the chat bot (latest upload)
-
-`application/json` body: `{ "message": "Food" }`
-
-The bot answers against the **most recent upload** in history. Simple queries
-are answered with rules (no AI); anything unrecognized returns a fallback
-telling the user what it can answer. (AI-powered analysis is planned next.)
-
-**Response types:**
-
-| `type`       | Reply shape                                                     |
-| ------------ | --------------------------------------------------------------- |
-| `category`   | Transactions for one category (table data) + spent/received/count |
-| `summary`    | The statement `summary` + a short `message`                     |
-| `empty`      | No statement uploaded yet (with guidance)                       |
-| `fallback`   | Could not understand — lists what it supports                   |
-| `error`      | Empty/malformed input                                           |
-
-**Example (category):**
-
-```json
-{
-  "type": "category",
-  "category": "Food",
-  "title": "Food — 28 transactions",
-  "message": "Here are your food transactions from \"statement.pdf\".",
-  "spent": 4421.9,
-  "received": 0,
-  "count": 28,
-  "transactions": [ { "sno": 9, "date": "19/04/2026", "merchant": "S V Foods", "category": "Food", "type": "debit", "amount": 125, "balance": 19997 } ]
-}
-```
-
-**Example (summary):**
-
-```json
-{
-  "type": "summary",
-  "focus": "spent",
-  "summary": { "totalSpent": 43162.74, "totalReceived": 54624, "net": 11461.26, "ledgerScore": 21, "transactionCount": 126, "categories": [] },
-  "message": "You spent ₹43,162.74 in total."
-}
-```
-
-### Recognized queries (rule-based, no AI)
-
-- Category names + aliases: `Food`, `transport`, `bills`, `grocery`, `score`,
-  `rent`, `sent`, `cash`, `cab`, `petrol`, `recharge`, `movie`, `hospital`, …
-- `overview` / `summary` / `total` / `analysis` → full overview
-- `total spent` / `kharcha` / `expense` → spent
-- `received` / `income` / `kamai` → received
-- `net` / `balance` / `savings` → net balance
-- `ledger score` → score
-- `how many` / `kitni` / `transactions` → transaction count
-- `hi` / `hello` / `namaste` → greeting
-
-Anything else → `fallback` (until the AI analysis step is wired in).
-
-## Errors
-
-Central error handler in `backend/src/middlewares/errorHandler.js`:
-
-| Condition                            | Status | Response                 |
-| ------------------------------------ | ------ | ------------------------ |
-| Multer error (upload)                | 400    | `Upload error: <message>` |
-| Non-PDF file                         | 400    | `Only PDF files are allowed!` |
-| Anything else                        | 500    | `{ "error": "<message>" }` |
-| Unknown route                        | 404    | `{ "error": "Route not found" }` |
+Category chips in the UI are built from the latest statement. The API still accepts a typed category that has zero rows and answers `No "<category>" transactions found`.

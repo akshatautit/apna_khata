@@ -1,85 +1,43 @@
-# Khaata AI — Frontend (React)
+# Frontend
 
-React front-end for Khaata AI, styled after the "ledger paper" design mockup.
-Built with **Vite** (fast dev server + build tooling) and **React Router** for
-navigation between the three sections: **Chat**, **Statements**, **History**.
+React app for Khaata AI. Vite serves it in development and builds the static site for Render.
 
-## Tech stack
-
-- **React** (functional components + hooks)
-- **Vite** — bundler / dev server (port 5173)
-- **React Router** — sidebar navigation (`/chat`, `/statements`, `/history`)
-- **CSS** — hand-written stylesheet (`App.css`) using the mockup's color system
-
-## Design system
-
-| Token | Color | Used for |
-| ----- | ----- | -------- |
-| `--ink` | `#16231C` | Sidebar, dark buttons |
-| `--paper` | `#EEEAE0` | Page background |
-| `--paper-2` | `#E4DECF` | Tracks/bars, tags |
-| `--ledger` | `#2F6F52` | Primary green (active nav, user messages) |
-| `--brass` | `#B8863B` | File message, secondary bars |
-| `--debit` | `#A2453D` | Money going out |
-| `--white` | `#FBFAF6` | Cards, inputs |
-
-Fonts: **Fraunces** (serif headings), **IBM Plex Sans** (body),
-**IBM Plex Mono** (amounts) — loaded from Google Fonts in `index.html`.
-
-## Project structure
-
-```
-frontend/
-├── index.html                  # App shell + Google Fonts
-├── vite.config.js              # Dev server + /api proxy → backend :5000
-├── src/
-│   ├── main.jsx                # React entry point
-│   ├── App.jsx                 # Layout: sidebar + routes
-│   ├── App.css                 # Full design system
-│   ├── pages/
-│   │   ├── Chat.jsx            # Chat UI (messages + composer)
-│   │   ├── Statements.jsx      # PDF upload → raw text + analytics preview
-│   │   └── History.jsx         # Past uploaded statements list
-```
-
-## Setup & run
+## Commands
 
 ```bash
-# 1. Install dependencies
 npm install
-
-# 2. Start the dev server
-npm run dev
+npm run dev      # http://localhost:5173
+npm run build    # writes dist/
 ```
 
-Open `http://localhost:5173`.
+Leave `VITE_API_URL` empty locally. `vite.config.js` proxies `/api` to `http://localhost:5000`.
 
-> The backend must also be running (port 5000). Vite proxies every `/api`
-> request to it automatically — see `server.proxy` in `vite.config.js`.
+On Render, `VITE_API_URL` must be `https://apna-khata-backend.onrender.com` before the build. The value is compiled into the JavaScript. Changing it later requires another frontend deploy.
 
 ## Pages
 
-### Chat (`/chat`)
-Conversation UI with bot/user message bubbles and a message composer
-(📎 attach + ➤ send). Chat still uses seeded demo messages — Gemini wiring
-comes in a later step.
+| Route | Who can open it | What it does |
+| --- | --- | --- |
+| `/login` | anyone | `POST /api/auth/login`, then stores the token |
+| `/register` | anyone | `POST /api/auth/register`, then stores the token |
+| `/statements` | logged in | Upload a PDF and show the summary |
+| `/history` | logged in | This user's saved uploads, by day |
+| `/chat` | logged in | Questions about the newest upload |
+| `/` | anyone | Sends you to `/statements` if `khata_token` exists, otherwise `/login` |
 
-### Statements (`/statements`) — the working feature
-- Drag & drop (or browse) a PhonePe PDF → uploads to
-  `POST /api/statements/upload`
-- Returns and displays the **raw extracted text** in the "Extracted Raw Text" panel
-- Below that are demo analytics (Total Spent / Total Received / Ledger Score,
-  Category Breakdown, Transactions table) — these are **placeholder numbers**
-  from the design mockup and will be fed from real parsed data later.
-- "Ask AI →" navigates to the Chat page.
+`App.jsx` wraps those last three routes in `ProtectedRoute`. The sidebar shows Login and Register for a guest, and Statements, History, Chat, plus Log out, after a token exists.
 
-### History (`/history`)
-List of previously uploaded statements. Data is demo rows for now — will be
-loaded from MongoDB in a later step.
+## Where the token lives
 
-## Roadmap (later steps)
+`context/AuthContext.jsx` writes two localStorage keys after a successful response:
 
-- JWT login/signup screens
-- Real transaction parsing → live stats, charts, ledger score
-- Gemini-powered Q&A on spending
-- Statement records stored in MongoDB and listed in History
+- `khata_token` — the JWT string
+- `khata_user` — `{ id, name, email }`
+
+`api.js` reads `khata_token` and sets `Authorization: Bearer <token>` on every request. A 401 clears both keys and sends the browser to `/login`, except when you are already on the login or register page.
+
+Inspect → Application → Local Storage only shows `khata_token` after login or register succeeds on that exact site. The Login page, while you are still Guest, is empty on purpose.
+
+## Chat screen
+
+Category buttons come from the latest statement's summary. A category with no rows is not shown. Overview is always shown when a statement exists. The five-number strip is rendered only when the API reply has `type: "summary"` and `focus: "overview"`.
