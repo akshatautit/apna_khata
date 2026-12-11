@@ -54,8 +54,15 @@ const RESPONSE_SPENT = ["spent", "spend", "spending", "kharacha", "kharcha", "kh
 const RESPONSE_RECEIVED = ["received", "receive", "receives", "receiving", "income", "earned", "credit", "kamai"];
 const RESPONSE_NET = ["net", "balance", "profit", "bachat", "savings"];
 const RESPONSE_SCORE = ["score", "ledger"];
-const RESPONSE_COUNT = ["count", "kitni", "transactions", "transaction", "how many"];
+const RESPONSE_COUNT = ["count", "kitni", "kitne", "how many", "number of"];
 const LIST_PHRASES = ["list", "lists", "bullet", "bullets", "show all", "show me all"];
+const AMOUNT_PHRASES = ["how much", "total", "sum", "amount", "kitna", "kitne"];
+const BALANCE_PHRASES = ["bank balance", "account balance", "current balance", "closing balance", "available balance"];
+const ANALYTICAL_WORDS = [
+  "why", "should", "suggest", "suggestion", "suggestions", "advice", "tips", "reduce", "cut",
+  "habit", "habits", "think", "compare", "comparison", "versus", "vs", "percent", "percentage",
+  "difference", "ratio", "average", "trend", "analyse", "analyze", "summarize", "summarise",
+];
 
 async function latestStatement(userId = null) {
   const entries = await getEntries({ userId });
@@ -89,27 +96,55 @@ function categoryTotals(transactions, category) {
   };
 }
 
-function detectCategory(message) {
+function detectCategories(message) {
   const norm = ` ${message
     .toLowerCase()
     .replace(/[^a-z0-9&]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()} `;
+  const found = new Set();
   for (const c of CATEGORIES) {
-    if (norm.includes(` ${c.toLowerCase()} `)) return c;
+    if (norm.includes(` ${c.toLowerCase()} `)) found.add(c);
   }
   for (const [alias, cat] of Object.entries(CATEGORY_ALIASES)) {
-    if (norm.includes(` ${alias} `)) return cat;
+    if (norm.includes(` ${alias} `)) found.add(cat);
   }
-  return null;
+  return [...found];
+}
+
+function detectCategory(message) {
+  return detectCategories(message)[0] || null;
 }
 
 function mentionsSpend(text) {
   return /\b(spend\w*|expense\w*|kharcha|kharacha|kharach)\b/.test(text);
 }
 
-function asksTopSpend(text) {
-  return mentionsSpend(text) && /\b(most|highest|biggest|maximum)\b/.test(text);
+function asksTopCategory(text) {
+  return mentionsSpend(text) && /\bmost\b/.test(text);
+}
+
+function asksTopTransaction(text) {
+  return (
+    /\b(highest|biggest|largest|maximum|max)\b/.test(text) &&
+    /\b(expense|payment|transaction|debit|spend|purchase)\b/.test(text)
+  );
+}
+
+function topTransactionMessage(meta) {
+  const debits = (meta.transactions || []).filter((t) => t.type !== "credit");
+  if (debits.length === 0) return `No spends found in "${meta.fileName}".`;
+  const top = debits.reduce((max, t) => (Number(t.amount) > Number(max.amount) ? t : max));
+  return `Your highest expense was ${formatINR(top.amount)} to ${top.merchant} on ${top.date} (${top.category}).`;
+}
+
+function balanceMessage(meta) {
+  const withBalance = (meta.transactions || []).filter((t) => typeof t.balance === "number");
+  if (withBalance.length === 0) {
+    return `This statement does not include an account balance. For this period, money received minus money spent is ${formatINR(meta.summary.net)}.`;
+  }
+  const last = withBalance[withBalance.length - 1];
+  return `The last balance shown in this statement is ${formatINR(last.balance)} on ${last.date}.`;
 }
 
 function topSpendMessage(meta) {
@@ -183,6 +218,92 @@ function sendResponse(res, payload) {
   res.json(payload);
 }
 
+/**
+ * Answers single-figure questions from the saved statement. Returns null when the
+ * question needs reasoning, compares categories, or does not match, so Gemini can answer.
+ */
+function localAnswer(lower, meta) {
+  const categories = detectCategories(lower);
+  if (containsAny(lower, ANALYTICAL_WORDS) || categories.length > 1) return null;
+
+  const asksAmount = containsAny(lower, AMOUNT_PHRASES);
+  const category = categories[0] || null;
+
+  if (containsAny(lower, BALANCE_PHRASES)) {
+    return { type: "fact", focus: "balance", message: balanceMessage(meta) };
+  }
+
+  if (asksTopTransaction(lower) && !category) {
+    return { type: "fact", focus: "spent", message: topTransactionMessage(meta) };
+  }
+
+  if (asksTopCategory(lower) && !category) {
+    return { type: "fact", focus: "spent", message: topSpendMessage(meta) };
+  }
+
+  if (category) {
+    const totals = categoryTotals(meta.transactions, category);
+    if (asksAmount) {
+      if (totals.count === 0) {
+        return { type: "fact", message: `No "${category}" transactions found in this statement.` };
+      }
+      const askingReceived = containsAny(lower, RESPONSE_RECEIVED) && !mentionsSpend(lower);
+      return {
+        type: "fact",
+        focus: askingReceived ? "received" : "spent",
+        message: askingReceived
+          ? `You received ${formatINR(totals.received)} in ${category}.`
+          : `You spent ${formatINR(totals.spent)} on ${category.toLowerCase()}.`,
+      };
+    }
+    if (totals.count === 0) {
+      return {
+        type: "category",
+        category,
+        message: `No "${category}" transactions found in this statement.`,
+        count: 0,
+        spent: 0,
+        received: 0,
+        transactions: [],
+      };
+    }
+    return {
+      type: "category",
+      category,
+      title: `${category} — ${totals.count} transaction${totals.count === 1 ? "" : "s"}`,
+      message: `Here are your ${category.toLowerCase()} transactions from "${meta.fileName}".`,
+      spent: totals.spent,
+      received: totals.received,
+      count: totals.count,
+      transactions: totals.transactions,
+    };
+  }
+
+  if (containsAny(lower, RESPONSE_COUNT)) {
+    return { type: "fact", focus: "count", message: `${meta.summary.transactionCount} transactions were parsed.` };
+  }
+  if (asksAmount && containsAny(lower, RESPONSE_SPENT)) {
+    return { type: "fact", focus: "spent", message: `You spent ${formatINR(meta.summary.totalSpent)} in total.` };
+  }
+  if (asksAmount && containsAny(lower, RESPONSE_RECEIVED)) {
+    return { type: "fact", focus: "received", message: `You received ${formatINR(meta.summary.totalReceived)} in total.` };
+  }
+  if (containsAny(lower, RESPONSE_NET)) {
+    return {
+      type: "fact",
+      focus: "net",
+      message: `Your net balance is ${formatINR(meta.summary.net)} (${meta.summary.net >= 0 ? "positive" : "negative"}).`,
+    };
+  }
+  if (containsAny(lower, RESPONSE_SCORE)) {
+    return { type: "fact", focus: "score", message: `Your ledger score is ${meta.summary.ledgerScore}/100.` };
+  }
+  if (containsAny(lower, RESPONSE_CATEGORIES)) {
+    return { type: "summary", focus: "overview", summary: meta.summary, message: `Overview of "${meta.fileName}":` };
+  }
+  return null;
+}
+
 // POST /api/chat/message — answers a chat message against the latest upload.
 async function chatMessage(req, res) {
   const raw = (req.body && req.body.message) || "";
@@ -217,101 +338,8 @@ async function chatMessage(req, res) {
     return sendResponse(res, listReply(meta, { flow, category }));
   }
 
-  const category = detectCategory(lower);
-  if (category && (mentionsSpend(lower) || containsAny(lower, ["how much"]) || containsAny(lower, RESPONSE_RECEIVED))) {
-    const totals = categoryTotals(meta.transactions, category);
-    if (totals.count === 0) {
-      return sendResponse(res, {
-        type: "fact",
-        message: `No "${category}" transactions found in this statement.`,
-      });
-    }
-    const askingReceived = containsAny(lower, RESPONSE_RECEIVED) && !mentionsSpend(lower);
-    return sendResponse(res, {
-      type: "fact",
-      focus: askingReceived ? "received" : "spent",
-      message: askingReceived
-        ? `You received ${formatINR(totals.received)} in ${category}.`
-        : `You spent ${formatINR(totals.spent)} on ${category.toLowerCase()}.`,
-    });
-  }
-
-  if (asksTopSpend(lower)) {
-    return sendResponse(res, {
-      type: "fact",
-      focus: "spent",
-      message: topSpendMessage(meta),
-    });
-  }
-
-  if (category) {
-    const totals = categoryTotals(meta.transactions, category);
-    if (totals.count === 0) {
-      return sendResponse(res, {
-        type: "category",
-        category,
-        message: `No "${category}" transactions found in this statement.`,
-        count: 0,
-        spent: 0,
-        received: 0,
-        transactions: [],
-      });
-    }
-    return sendResponse(res, {
-      type: "category",
-      category,
-      title: `${category} — ${totals.count} transaction${totals.count === 1 ? "" : "s"}`,
-      message: `Here are your ${category.toLowerCase()} transactions from "${meta.fileName}".`,
-      spent: totals.spent,
-      received: totals.received,
-      count: totals.count,
-      transactions: totals.transactions,
-    });
-  }
-
-  if (containsAny(lower, RESPONSE_SPENT)) {
-    return sendResponse(res, {
-      type: "fact",
-      focus: "spent",
-      message: `You spent ${formatINR(meta.summary.totalSpent)} in total.`,
-    });
-  }
-  if (containsAny(lower, RESPONSE_RECEIVED)) {
-    return sendResponse(res, {
-      type: "fact",
-      focus: "received",
-      message: `You received ${formatINR(meta.summary.totalReceived)} in total.`,
-    });
-  }
-  if (containsAny(lower, RESPONSE_NET)) {
-    return sendResponse(res, {
-      type: "fact",
-      focus: "net",
-      message: `Your net balance is ${formatINR(meta.summary.net)} (${meta.summary.net >= 0 ? "positive" : "negative"}).`,
-    });
-  }
-  if (containsAny(lower, RESPONSE_SCORE)) {
-    return sendResponse(res, {
-      type: "fact",
-      focus: "score",
-      message: `Your ledger score is ${meta.summary.ledgerScore}/100.`,
-    });
-  }
-  if (containsAny(lower, RESPONSE_COUNT)) {
-    return sendResponse(res, {
-      type: "fact",
-      focus: "count",
-      message: `${meta.summary.transactionCount} transactions were parsed.`,
-    });
-  }
-  if (containsAny(lower, RESPONSE_CATEGORIES)) {
-    return sendResponse(res, {
-      type: "summary",
-      focus: "overview",
-      summary: meta.summary,
-      message: `Overview of "${meta.fileName}":`,
-    });
-  }
+  const local = localAnswer(lower, meta);
+  if (local) return sendResponse(res, local);
 
   const answer = await answerQuestion(message, meta);
   if (answer && answer.kind === "tool") {
@@ -337,6 +365,14 @@ async function chatMessage(req, res) {
         return sendResponse(res, { type: "fact", message: `${meta.summary.transactionCount} transactions were parsed.` });
       }
     }
+  }
+  if (answer && answer.kind === "unavailable") {
+    return sendResponse(res, {
+      type: "fallback",
+      categories: CATEGORIES,
+      message:
+        'The AI assistant is busy right now, so I could not answer that. Try again in a minute, or ask "total spent", "Food", or "Overview".',
+    });
   }
   if (answer && answer.kind === "text") {
     return sendResponse(res, {

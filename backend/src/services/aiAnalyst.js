@@ -70,8 +70,9 @@ function readModelParts(data) {
 
 /**
  * Local chat functions run before this. Gemini may call one of those functions.
- * If it does not, it answers in text. Returns null when the key is missing or the call fails.
- * @returns {Promise<{kind:"tool",name:string,args:object}|{kind:"text",message:string}|null>}
+ * If it does not, it answers in text. Returns null when the key is missing or the reply is empty,
+ * and kind "unavailable" when the request fails (quota, overload, timeout).
+ * @returns {Promise<{kind:"tool",name:string,args:object}|{kind:"text",message:string}|{kind:"unavailable",status:number|null}|null>}
  */
 async function answerQuestion(question, meta) {
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
@@ -95,26 +96,33 @@ async function answerQuestion(question, meta) {
     question,
   ].join("\n");
 
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const body = {
+    contents: [{ parts: [{ text: prompt }] }],
+    tools: TOOLS,
+    generationConfig: {
+      temperature: 0.2,
+      maxOutputTokens: 1024,
+    },
+  };
+  const config = {
+    headers: {
+      "Content-Type": "application/json",
+      "X-goog-api-key": apiKey,
+    },
+    timeout: 20000,
+  };
+
   try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-    const res = await axios.post(
-      url,
-      {
-        contents: [{ parts: [{ text: prompt }] }],
-        tools: TOOLS,
-        generationConfig: {
-          temperature: 0.2,
-          maxOutputTokens: 1024,
-        },
-      },
-      {
-        headers: {
-          "Content-Type": "application/json",
-          "X-goog-api-key": apiKey,
-        },
-        timeout: 20000,
-      }
-    );
+    let res;
+    try {
+      res = await axios.post(url, body, config);
+    } catch (e) {
+      if (e.response?.status !== 503) throw e;
+      console.warn(`[chat-ai] HTTP ${e.response.status}, retrying once`);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      res = await axios.post(url, body, config);
+    }
 
     const parts = readModelParts(res.data);
     const call = parts.find((part) => part.functionCall);
@@ -143,7 +151,7 @@ async function answerQuestion(question, meta) {
       `[chat-ai] HTTP ${e.response?.status || "network"} → fallback phrase:`,
       e.message
     );
-    return null;
+    return { kind: "unavailable", status: e.response?.status || null };
   }
 }
 
