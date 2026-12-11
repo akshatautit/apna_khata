@@ -84,6 +84,21 @@ function formatINR(amount) {
   );
 }
 
+function withGroupedRupees(text) {
+  return String(text).replace(/₹\s*(\d[\d,]*(?:\.\d+)?)/g, (_, raw) => formatINR(raw.replace(/,/g, "")));
+}
+
+function renderInline(text) {
+  const normalized = withGroupedRupees(text || "");
+  const parts = normalized.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, index) => {
+    if (part.startsWith("**") && part.endsWith("**")) {
+      return <strong key={index}>{part.slice(2, -2)}</strong>;
+    }
+    return <span key={index}>{part}</span>;
+  });
+}
+
 export default function Chat() {
   const { user } = useAuth();
   const userId = user?.id || "";
@@ -259,10 +274,10 @@ export default function Chat() {
         const intro = lines.filter((line) => !line.startsWith("- ") && !line.startsWith("• ")).join(" ");
         return (
           <>
-            {intro ? <div>{intro}</div> : null}
+            {intro ? <div>{renderInline(intro)}</div> : null}
             <ul className="msg-list">
               {bullets.map((line) => (
-                <li key={line}>{line.replace(/^(- |• )/, "")}</li>
+                <li key={line}>{renderInline(line.replace(/^(- |• )/, ""))}</li>
               ))}
             </ul>
           </>
@@ -317,7 +332,11 @@ export default function Chat() {
           const fromGemini = m.reply?.type === "analysis";
           return (
             <div key={i} className={`msg ${m.role}${m.role === "bot" ? (fromGemini ? " ai" : " fn") : ""}`}>
-              {m.reply?.type === "analysis" && analysisHasBullets(m.reply) ? null : m.text}
+              {m.reply?.type === "analysis" && analysisHasBullets(m.reply)
+                ? null
+                : m.role === "bot"
+                  ? renderInline(m.text)
+                  : m.text}
               {m.role === "bot" && renderReply(m.reply)}
             </div>
           );

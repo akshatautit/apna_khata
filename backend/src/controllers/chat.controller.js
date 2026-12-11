@@ -51,7 +51,7 @@ const CATEGORY_ALIASES = {
 const GREETINGS = ["hi", "hello", "hey", "namaste", "namaskar"];
 const RESPONSE_CATEGORIES = ["overview", "summary", "overall"];
 const RESPONSE_SPENT = ["spent", "kharacha", "kharcha", "kharach", "expense", "expenditure"];
-const RESPONSE_RECEIVED = ["received", "income", "earned", "credit", "kamai"];
+const RESPONSE_RECEIVED = ["received", "receive", "receives", "receiving", "income", "earned", "credit", "kamai"];
 const RESPONSE_NET = ["net", "balance", "profit", "bachat", "savings"];
 const RESPONSE_SCORE = ["score", "ledger"];
 const RESPONSE_COUNT = ["count", "kitni", "transactions", "transaction", "how many"];
@@ -102,6 +102,24 @@ function detectCategory(message) {
 
 function mentionsSpend(text) {
   return /\b(spend\w*|expense\w*|kharcha|kharacha|kharach)\b/.test(text);
+}
+
+function asksTopSpend(text) {
+  return mentionsSpend(text) && /\b(most|highest|biggest|maximum)\b/.test(text);
+}
+
+function topSpendMessage(meta) {
+  const ranked = (meta.summary?.categories || [])
+    .filter((c) => Number(c.spent) > 0)
+    .sort((a, b) => b.spent - a.spent);
+  if (ranked.length === 0) return `No spends found in "${meta.fileName}".`;
+  const top = ranked[0];
+  let message = `You are spending the most in the ${top.name} category at ${formatINR(top.spent)}.`;
+  const specific = ranked.find((c) => c.name !== "Other");
+  if (top.name === "Other" && specific) {
+    message += ` Among specific categories, your highest spending is in ${specific.name} at ${formatINR(specific.spent)}.`;
+  }
+  return message;
 }
 
 function listTransactions(meta, { flow = "debit", category = null } = {}) {
@@ -196,6 +214,32 @@ async function chatMessage(req, res) {
   }
 
   const category = detectCategory(lower);
+  if (category && (mentionsSpend(lower) || containsAny(lower, ["how much"]) || containsAny(lower, RESPONSE_RECEIVED))) {
+    const totals = categoryTotals(meta.transactions, category);
+    if (totals.count === 0) {
+      return sendResponse(res, {
+        type: "fact",
+        message: `No "${category}" transactions found in this statement.`,
+      });
+    }
+    const askingReceived = containsAny(lower, RESPONSE_RECEIVED) && !mentionsSpend(lower);
+    return sendResponse(res, {
+      type: "fact",
+      focus: askingReceived ? "received" : "spent",
+      message: askingReceived
+        ? `You received ${formatINR(totals.received)} in ${category}.`
+        : `You spent ${formatINR(totals.spent)} on ${category.toLowerCase()}.`,
+    });
+  }
+
+  if (asksTopSpend(lower)) {
+    return sendResponse(res, {
+      type: "fact",
+      focus: "spent",
+      message: topSpendMessage(meta),
+    });
+  }
+
   if (category) {
     const totals = categoryTotals(meta.transactions, category);
     if (totals.count === 0) {
