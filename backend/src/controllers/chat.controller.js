@@ -50,7 +50,7 @@ const CATEGORY_ALIASES = {
 
 const GREETINGS = ["hi", "hello", "hey", "namaste", "namaskar"];
 const RESPONSE_CATEGORIES = ["overview", "summary", "overall"];
-const RESPONSE_SPENT = ["spent", "kharacha", "kharcha", "kharach", "expense", "expenditure"];
+const RESPONSE_SPENT = ["spent", "spend", "spending", "kharacha", "kharcha", "kharach", "expense", "expenses", "expenditure"];
 const RESPONSE_RECEIVED = ["received", "receive", "receives", "receiving", "income", "earned", "credit", "kamai"];
 const RESPONSE_NET = ["net", "balance", "profit", "bachat", "savings"];
 const RESPONSE_SCORE = ["score", "ledger"];
@@ -90,7 +90,11 @@ function categoryTotals(transactions, category) {
 }
 
 function detectCategory(message) {
-  const norm = ` ${message.toLowerCase()} `;
+  const norm = ` ${message
+    .toLowerCase()
+    .replace(/[^a-z0-9&]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()} `;
   for (const c of CATEGORIES) {
     if (norm.includes(` ${c.toLowerCase()} `)) return c;
   }
