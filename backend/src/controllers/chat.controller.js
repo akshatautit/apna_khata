@@ -48,7 +48,12 @@ const CATEGORY_ALIASES = {
   other: "Other",
 };
 
-const GREETINGS = ["hi", "hello", "hey", "namaste", "namaskar"];
+const GREETING_WORD = /^(h+i+|hel+o+|hey+|hlo+|namaste|namaskar)$/;
+const SHOW_WORDS = ["show", "see", "tell", "display", "all", "give", "what are"];
+const PLAIN_EXPENSE_WORDS = new Set([
+  "show", "see", "tell", "display", "all", "give", "what", "are", "is", "me", "my", "i", "the", "please", "pls",
+  "can", "you", "of", "list", "expense", "expenses", "spend", "spends", "spending", "kharcha", "kharacha", "kharach",
+]);
 const RESPONSE_CATEGORIES = ["overview", "summary", "overall"];
 const RESPONSE_SPENT = ["spent", "spend", "spending", "kharacha", "kharcha", "kharach", "expense", "expenses", "expenditure"];
 const RESPONSE_RECEIVED = ["received", "receive", "receives", "receiving", "income", "earned", "credit", "kamai"];
@@ -76,6 +81,17 @@ function containsAny(text, words) {
     .replace(/\s+/g, " ")
     .trim()} `;
   return words.some((w) => padded.includes(` ${w} `));
+}
+
+function withoutGreeting(text) {
+  const words = text.replace(/[^a-z0-9&\u0900-\u097f]+/g, " ").trim().split(/\s+/).filter(Boolean);
+  let greeted = false;
+  while (words.length && GREETING_WORD.test(words[0])) {
+    words.shift();
+    greeted = true;
+  }
+  if (greeted && words[0] === "there") words.shift();
+  return words.join(" ");
 }
 
 function categoryTotals(transactions, category) {
@@ -282,6 +298,10 @@ function localAnswer(lower, meta) {
   if (containsAny(lower, RESPONSE_COUNT)) {
     return { type: "fact", focus: "count", message: `${meta.summary.transactionCount} transactions were parsed.` };
   }
+  const plainExpenseRequest = lower.split(" ").every((w) => PLAIN_EXPENSE_WORDS.has(w));
+  if (mentionsSpend(lower) && !asksAmount && containsAny(lower, SHOW_WORDS) && plainExpenseRequest) {
+    return listReply(meta, { flow: "debit" });
+  }
   if (asksAmount && containsAny(lower, RESPONSE_SPENT)) {
     return { type: "fact", focus: "spent", message: `You spent ${formatINR(meta.summary.totalSpent)} in total.` };
   }
@@ -320,9 +340,9 @@ async function chatMessage(req, res) {
     });
   }
 
-  const lower = message.toLowerCase();
+  const lower = withoutGreeting(message.toLowerCase());
 
-  if (containsAny(lower, GREETINGS)) {
+  if (!lower) {
     return sendResponse(res, {
       type: "greeting",
       message: `Hi! I can help you understand "${meta.fileName}". Pick a category below or ask a question.`,
